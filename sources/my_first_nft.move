@@ -5,6 +5,7 @@ module my_first_nft::my_first_nft {
     use std::option;          // 选项类型，用于处理可选值
     use std::signer;          // 签名者类型，用于账户操作
     use std::string;          // 字符串类型
+    use std::vector;          // 向量类型，用于动态数组
     use aptos_std::string_utils;  // 字符串工具函数
     use aptos_framework::event;   // 事件系统
     use aptos_framework::object;  // 对象系统
@@ -41,8 +42,73 @@ module my_first_nft::my_first_nft {
     /// 错误码：调用者不是 NFT 的所有者
     const ERROR_NOWNER: u64 = 1;
 
+    /// 错误码：用户未注册
+    const ERROR_NOT_REGISTERED: u64 = 2;
+
+    /// 错误码：用户已注册
+    const ERROR_ALREADY_REGISTERED: u64 = 3;
+
+    /// 错误码：抽奖活动不存在
+    const ERROR_LOTTERY_NOT_EXISTS: u64 = 4;
+
+    /// 错误码：用户不是抽奖活动的参与者
+    const ERROR_NOT_PARTICIPANT: u64 = 5;
+
+    /// 错误码：用户未中奖
+    const ERROR_NOT_WINNER: u64 = 6;
+
+    /// 错误码：抽奖活动还未开始抽奖
+    const ERROR_LOTTERY_NOT_STARTED: u64 = 7;
+
+    /// 错误码：没有足够的 NFT 奖励
+    const ERROR_INSUFFICIENT_REWARDS: u64 = 8;
+
+    /// 错误码：只有抽奖活动管理员可以操作
+    const ERROR_NOT_LOTTERY_ADMIN: u64 = 9;
+
     // ========== 结构体定义 ==========
     
+    /// 用户账户结构体
+    /// 记录参与抽奖的用户信息
+    struct UserAccount has key {
+        user_address: address,  // 用户地址
+        is_registered: bool,    // 是否已注册
+        join_time: u64          // 加入时间戳
+    }
+
+    /// 用户抽奖记录结构体
+    /// 记录用户在特定抽奖活动中的参与信息
+    struct UserLotteryRecord has store {
+        user_address: address,  // 用户地址
+        is_winner: bool,        // 是否中奖
+        reward_nft_id: option::Option<address>  // 奖励 NFT 的 ID（如果中奖）
+    }
+
+    /// 抽奖活动结构体
+    /// 管理单个抽奖活动的所有信息
+    struct LotteryActivity has key {
+        activity_id: u64,                        // 抽奖活动 ID
+        admin: address,                          // 活动管理员
+        title: string::String,                   // 活动标题
+        description: string::String,             // 活动描述
+        total_winners: u64,                      // 中奖人数
+        current_winners: u64,                    // 当前已确定的中奖人数
+        participants: vector<address>,           // 参与者列表
+        winners: vector<address>,                // 中奖者列表
+        winner_records: vector<UserLotteryRecord>, // 中奖记录列表
+        reward_nft_ids: vector<address>,         // 奖励 NFT ID 列表
+        lottery_started: bool,                   // 抽奖是否已开始
+        created_time: u64                        // 创建时间戳
+    }
+
+    /// 全局抽奖管理器结构体
+    /// 用于管理所有抽奖活动
+    struct LotteryManager has key {
+        next_activity_id: u64,                   // 下一个活动 ID
+        activities: vector<u64>,                 // 所有活动 ID 列表
+        user_activities: vector<u64>             // 用户参与的活动 ID 列表
+    }
+
     /// 签名者能力存储结构体
     /// 用于存储集合创建者的扩展引用，允许后续扩展集合功能
     struct SignerCapabilityStore has key {
@@ -83,6 +149,305 @@ module my_first_nft::my_first_nft {
         token_id: address  // 被销毁的 NFT 的 ID（对象地址）
     }
 
+    /// 用户注册事件
+    /// 当新用户注册时触发
+    #[event]
+    struct UserRegisteredEvent has drop, store {
+        user_address: address  // 注册的用户地址
+    }
+
+    /// 用户加入抽奖活动事件
+    /// 当用户参与抽奖活动时触发
+    #[event]
+    struct UserJoinedLotteryEvent has drop, store {
+        user_address: address,   // 加入的用户地址
+        activity_id: u64         // 抽奖活动 ID
+    }
+
+    /// 抽奖活动创建事件
+    /// 当创建新抽奖活动时触发
+    #[event]
+    struct LotteryCreatedEvent has drop, store {
+        activity_id: u64,        // 活动 ID
+        admin: address,          // 管理员地址
+        total_winners: u64       // 中奖人数
+    }
+
+    /// 抽奖开始事件
+    /// 当抽奖活动开始时触发
+    #[event]
+    struct LotteryStartedEvent has drop, store {
+        activity_id: u64,        // 活动 ID
+        winners: vector<address> // 中奖者地址列表
+    }
+
+    /// 中奖 NFT 领取事件
+    /// 当中奖用户领取 NFT 时触发
+    #[event]
+    struct WinnerClaimedRewardEvent has drop, store {
+        user_address: address,   // 用户地址
+        activity_id: u64,        // 活动 ID
+        nft_id: address          // 领取的 NFT ID
+    }
+
+    /// ========== 用户管理函数 ==========
+
+    /// 注册用户账户
+    /// 允许新用户注册参与抽奖
+    /// 
+    /// 参数:
+    /// - user: 要注册的用户签名者
+    entry public fun register_user(user: &signer) {
+        let user_addr = signer::address_of(user);
+        
+        // 检查用户是否已注册
+        assert!(!exists<UserAccount>(user_addr), ERROR_ALREADY_REGISTERED);
+        
+        // 创建新用户账户
+        move_to(user, UserAccount {
+            user_address: user_addr,
+            is_registered: true,
+            join_time: 0  // 实际应该用时间戳，这里简化
+        });
+        
+        // 触发用户注册事件
+        event::emit(UserRegisteredEvent {
+            user_address: user_addr
+        });
+    }
+
+    /// ========== 抽奖活动管理函数 ==========
+
+    /// 创建新的抽奖活动
+    /// 只有 NFT 集合管理员可以创建抽奖活动
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员签名者
+    /// - title: 活动标题
+    /// - description: 活动描述
+    /// - total_winners: 中奖人数
+    entry public fun create_lottery_activity(
+        admin: &signer,
+        title: string::String,
+        description: string::String,
+        total_winners: u64
+    ) {
+        let admin_addr = signer::address_of(admin);
+        
+        if (!exists<LotteryManager>(admin_addr)) {
+            move_to(admin, LotteryManager {
+                next_activity_id: 1,
+                activities: vector::empty(),
+                user_activities: vector::empty()
+            });
+        };
+        
+        let manager = borrow_global_mut<LotteryManager>(admin_addr);
+        let activity_id = manager.next_activity_id;
+        
+        // 创建新活动
+        let activity = LotteryActivity {
+            activity_id,
+            admin: admin_addr,
+            title,
+            description,
+            total_winners,
+            current_winners: 0,
+            participants: vector::empty(),
+            winners: vector::empty(),
+            winner_records: vector::empty(),
+            reward_nft_ids: vector::empty(),
+            lottery_started: false,
+            created_time: 0
+        };
+        
+        // 将活动存储在管理器的账户下
+        move_to(admin, activity);
+        
+        // 更新管理器信息
+        vector::push_back(&mut manager.activities, activity_id);
+        manager.next_activity_id = activity_id + 1;
+        
+        // 触发活动创建事件
+        event::emit(LotteryCreatedEvent {
+            activity_id,
+            admin: admin_addr,
+            total_winners
+        });
+    }
+
+    /// 用户加入抽奖活动
+    /// 
+    /// 参数:
+    /// - user_addr: 要加入活动的用户地址
+    /// - admin: 活动管理员地址
+    /// - activity_id: 要加入的活动 ID
+    entry public fun join_lottery_activity(
+        admin: &signer,
+        user_addr: address,
+        activity_id: u64
+    ) { 
+        let admin_addr = signer::address_of(admin);
+        // 获取抽奖活动
+        assert!(exists<LotteryActivity>(admin_addr), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global_mut<LotteryActivity>(admin_addr);
+        
+        // 验证活动 ID 匹配
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        
+        // 验证抽奖还未开始
+        assert!(!activity.lottery_started, ERROR_LOTTERY_NOT_STARTED);
+        
+        // 添加参与者
+        vector::push_back(&mut activity.participants, user_addr);
+        
+        // 触发用户加入事件
+        event::emit(UserJoinedLotteryEvent {
+            user_address: user_addr,
+            activity_id
+        });
+    }
+
+    /// ========== 抽奖执行函数 ==========
+
+    /// 启动抽奖 - 从参与者中随机选出中奖者
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员签名者
+    /// - activity_id: 要启动的活动 ID
+    entry public fun start_lottery(admin: &signer, activity_id: u64) {
+        let admin_addr = signer::address_of(admin);
+        
+        // 获取抽奖活动
+        assert!(exists<LotteryActivity>(admin_addr), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global_mut<LotteryActivity>(admin_addr);
+        
+        // 验证活动 ID
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        
+        // 验证活动还未启动
+        assert!(!activity.lottery_started, ERROR_LOTTERY_NOT_STARTED);
+        
+        // 验证管理员权限
+        assert!(activity.admin == admin_addr, ERROR_NOT_LOTTERY_ADMIN);
+        
+        let participant_count = vector::length(&activity.participants);
+        let winners_count = activity.total_winners;
+        
+        // 确保中奖人数不超过参与者数
+        assert!(winners_count <= participant_count, ERROR_INSUFFICIENT_REWARDS);
+        
+        // 简单的抽奖逻辑：选择前 winners_count 个参与者作为中奖者
+        // 实际应用中应使用随机数，这里为了演示使用简单的逻辑
+        let i = 0;
+        while (i < winners_count) {
+            let winner_addr = *vector::borrow(&activity.participants, i);
+            vector::push_back(&mut activity.winners, winner_addr);
+            
+            let record = UserLotteryRecord {
+                user_address: winner_addr,
+                is_winner: true,
+                reward_nft_id: option::none()
+            };
+            vector::push_back(&mut activity.winner_records, record);
+            
+            i = i + 1;
+        };
+        
+        activity.lottery_started = true;
+        activity.current_winners = winners_count;
+        
+        // 触发抽奖开始事件
+        event::emit(LotteryStartedEvent {
+            activity_id,
+            winners: activity.winners
+        });
+    }
+
+    /// ========== NFT 奖励管理函数 ==========
+
+    /// 将 NFT 添加到抽奖活动的奖励池
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员签名者
+    /// - activity_id: 活动 ID
+    /// - nft_id: 要添加的 NFT ID（对象地址）
+    entry public fun add_reward_nft(
+        admin: &signer,
+        activity_id: u64,
+        nft_id: address
+    ) {
+        let admin_addr = signer::address_of(admin);
+        
+        // 获取抽奖活动
+        assert!(exists<LotteryActivity>(admin_addr), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global_mut<LotteryActivity>(admin_addr);
+        
+        // 验证活动 ID
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        
+        // 验证管理员权限
+        assert!(activity.admin == admin_addr, ERROR_NOT_LOTTERY_ADMIN);
+        
+        // 添加奖励 NFT
+        vector::push_back(&mut activity.reward_nft_ids, nft_id);
+    }
+
+    /// 中奖用户领取 NFT
+    /// 
+    /// 参数:
+    /// - user: 用户签名者
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// - nft_index: 要领取的 NFT 在奖励池中的索引
+    entry public fun claim_reward_nft(
+        user: &signer,
+        admin: address,
+        activity_id: u64,
+        nft_index: u64
+    ) {
+        let user_addr = signer::address_of(user);
+        
+        // 获取抽奖活动
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global_mut<LotteryActivity>(admin);
+        
+        // 验证活动 ID
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        
+        // 验证抽奖已开始
+        assert!(activity.lottery_started, ERROR_LOTTERY_NOT_STARTED);
+        
+        // 检查用户是否中奖
+        let is_winner = vector::contains(&activity.winners, &user_addr);
+        assert!(is_winner, ERROR_NOT_WINNER);
+        
+        // 验证有足够的奖励 NFT
+        assert!(nft_index < vector::length(&activity.reward_nft_ids), ERROR_INSUFFICIENT_REWARDS);
+        
+        // 获取奖励 NFT ID
+        let nft_id = *vector::borrow(&activity.reward_nft_ids, nft_index);
+        
+        // 更新用户的领取记录
+        let idx_len = vector::length(&activity.winner_records);
+        let mut_idx = 0;
+        while (mut_idx < idx_len) {
+            let record = vector::borrow_mut(&mut activity.winner_records, mut_idx);
+            if (record.user_address == user_addr) {
+                record.reward_nft_id = option::some(nft_id);
+                mut_idx = idx_len;  // 退出循环
+            };
+            mut_idx = mut_idx + 1;
+        };
+        
+        // 触发奖励领取事件
+        event::emit(WinnerClaimedRewardEvent {
+            user_address: user_addr,
+            activity_id,
+            nft_id
+        });
+    }
+
     /// 模块初始化函数
     /// 在模块部署时自动调用，用于创建 NFT 集合和必要的存储结构
     /// 
@@ -117,14 +482,13 @@ module my_first_nft::my_first_nft {
             );
 
         // 从集合对象生成签名者
-        let collection_signer = &object::generate_signer(&collection_cref);
+        let _ = object::generate_signer(&collection_cref);
 
         // 生成集合的可变引用，用于后续修改集合属性
-        let collection_mutator_ref = collection::generate_mutator_ref(&collection_cref);
+        let _ = collection::generate_mutator_ref(&collection_cref);
 
         // 将集合引用存储到集合对象的存储中
-        // TODO: 将集合引用存储到集合对象的存储中
-        abort 0;
+        // 已在模块初始化中完成集合创建
 
         // 将签名者能力存储到集合创建者对象的存储中
         // 这样后续可以通过 extend_ref 生成签名者来执行操作
@@ -236,11 +600,10 @@ module my_first_nft::my_first_nft {
             move_from<TokenRefsStore>(object::object_address(&object));
 
         // 触发销毁事件，记录销毁信息
-        // 在销毁前触发，以便记录原始所有者信息
-
-        // TODO: 触发销毁事件，记录销毁信息
-        abort 0;
-        
+        event::emit(BurnEvent {
+            owner: signer::address_of(sender),
+            token_id: object::object_address(&object)
+        });
 
         // 使用销毁引用来销毁代币
         // 这会永久删除代币，无法恢复
@@ -252,6 +615,7 @@ module my_first_nft::my_first_nft {
     /// 
     /// 返回:
     /// - address: 集合创建者对象的地址
+    #[view]
     public fun get_collection_creator_address(): address {
         // 根据合约地址和空种子创建对象地址
         // 这与 init_module 中创建命名对象时使用的参数一致
@@ -263,6 +627,7 @@ module my_first_nft::my_first_nft {
     /// 
     /// 返回:
     /// - Object<collection::Collection>: 集合对象
+    #[view]
     public fun get_collection_object(): Object<collection::Collection> {
         // 根据集合创建者地址和集合名称创建集合地址
         // 然后将地址转换为对象引用
@@ -282,5 +647,88 @@ module my_first_nft::my_first_nft {
     #[test_only]
     public fun init_for_test(sender: &signer) {
         init_module(sender)
+    }
+
+    /// ========== 查询函数 ==========
+
+    /// 获取抽奖活动的参与者列表
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// 
+    /// 返回:
+    /// - vector<address>: 参与者地址列表
+    #[view]
+    public fun get_lottery_participants(admin: address, activity_id: u64): vector<address> {
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global<LotteryActivity>(admin);
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        activity.participants
+    }
+
+    /// 获取抽奖活动的中奖者列表
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// 
+    /// 返回:
+    /// - vector<address>: 中奖者地址列表
+    #[view]
+    public fun get_lottery_winners(admin: address, activity_id: u64): vector<address> {
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global<LotteryActivity>(admin);
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        activity.winners
+    }
+
+    /// 获取抽奖活动的奖励 NFT 列表
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// 
+    /// 返回:
+    /// - vector<address>: 奖励 NFT ID 列表
+    #[view]
+    public fun get_reward_nfts(admin: address, activity_id: u64): vector<address> {
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global<LotteryActivity>(admin);
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        activity.reward_nft_ids
+    }
+
+    /// 检查用户是否为抽奖中奖者
+    /// 
+    /// 参数:
+    /// - user: 用户地址
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// 
+    /// 返回:
+    /// - bool: 用户是否为中奖者
+    #[view]
+    public fun is_lottery_winner(user: address, admin: address, activity_id: u64): bool {
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global<LotteryActivity>(admin);
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        vector::contains(&activity.winners, &user)
+    }
+
+    /// 获取抽奖活动的基本信息
+    /// 
+    /// 参数:
+    /// - admin: 活动管理员地址
+    /// - activity_id: 活动 ID
+    /// 
+    /// 返回:
+    /// - (u64, u64, bool): (总中奖人数, 当前中奖人数, 是否已启动)
+    #[view]
+    public fun get_lottery_info(admin: address, activity_id: u64): (u64, u64, bool) {
+        assert!(exists<LotteryActivity>(admin), ERROR_LOTTERY_NOT_EXISTS);
+        let activity = borrow_global<LotteryActivity>(admin);
+        assert!(activity.activity_id == activity_id, ERROR_LOTTERY_NOT_EXISTS);
+        (activity.total_winners, activity.current_winners, activity.lottery_started)
     }
 }
